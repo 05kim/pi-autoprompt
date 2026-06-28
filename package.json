@@ -1,0 +1,35 @@
+{
+  "name": "@kim05/pi-autoprompt",
+  "version": "0.1.0",
+  "description": "A Pi extension that automatically continues with required follow-up coding tasks.",
+  "type": "module",
+  "license": "MIT",
+  "author": "05kim",
+  "homepage": "https://github.com/05kim/pi-autoprompt#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/05kim/pi-autoprompt.git"
+  },
+  "files": [
+    "README.md",
+    "README.ko.md",
+    "index.ts",
+    "package.json"
+  ],
+  "scripts": {
+    "test": "npm exec --yes --package esbuild -- esbuild cache-usage.test.ts --bundle --platform=node --format=esm --alias:@earendil-works/pi-coding-agent=./test-pi-stub.ts --outfile=/tmp/pi-autoprompt-cache-test.mjs && node /tmp/pi-autoprompt-cache-test.mjs"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "autoprompt"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
