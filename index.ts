@@ -513,6 +513,52 @@ async function generateCachedSuggestions(prompt: string, ctx: ExtensionContext):
 	);
 }
 
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[PX^_][\s\S]*?\x1b\\|[@-Z\\-_])/g;
+
+function charDisplayWidth(char: string): number {
+	const code = char.codePointAt(0) ?? 0;
+	if (code === 0) return 0;
+	if (code < 32 || (code >= 0x7f && code < 0xa0)) return 0;
+	if (
+		(code >= 0x0300 && code <= 0x036f) ||
+		(code >= 0x1ab0 && code <= 0x1aff) ||
+		(code >= 0x1dc0 && code <= 0x1dff) ||
+		(code >= 0x20d0 && code <= 0x20ff) ||
+		(code >= 0xfe00 && code <= 0xfe0f)
+	) return 0;
+	if (
+		(code >= 0x1100 && code <= 0x115f) ||
+		(code >= 0x2329 && code <= 0x232a) ||
+		(code >= 0x2e80 && code <= 0xa4cf) ||
+		(code >= 0xac00 && code <= 0xd7a3) ||
+		(code >= 0xf900 && code <= 0xfaff) ||
+		(code >= 0xfe10 && code <= 0xfe19) ||
+		(code >= 0xfe30 && code <= 0xfe6f) ||
+		(code >= 0xff00 && code <= 0xff60) ||
+		(code >= 0xffe0 && code <= 0xffe6) ||
+		(code >= 0x1f300 && code <= 0x1faff) ||
+		(code >= 0x20000 && code <= 0x3fffd)
+	) return 2;
+	return 1;
+}
+
+function visibleWidth(text: string): number {
+	return Array.from(text.replace(ANSI_ESCAPE_RE, "")).reduce((width, char) => width + charDisplayWidth(char), 0);
+}
+
+function truncateToWidth(text: string, width: number): string {
+	if (width <= 0) return "";
+	let used = 0;
+	let out = "";
+	for (const char of Array.from(text)) {
+		const next = used + charDisplayWidth(char);
+		if (next > width) break;
+		out += char;
+		used = next;
+	}
+	return out;
+}
+
 function optionLabel(s: Suggestion, index: number): string {
 	const reason = s.reason ? ` — ${s.reason}` : "";
 	return `${index + 1}. ${s.prompt}${reason}`;
@@ -590,6 +636,100 @@ export function sendAutopromptMessage(pi: Pick<ExtensionAPI, "sendUserMessage">,
 		if (!isAgentAlreadyProcessingError(error) || attempt >= AUTOPROMPT_SEND_MAX_ATTEMPTS) throw error;
 		setTimeout(() => sendAutopromptMessage(pi, ctx, message, attempt + 1), AUTOPROMPT_SEND_RETRY_MS);
 	}
+}
+
+async function selectAutopromptChoice(ctx: ExtensionContext, title: string, options: string[]): Promise<string | undefined> {
+	const mode = (ctx as ExtensionContext & { mode?: string }).mode;
+	if (mode !== "tui") {
+		return ctx.ui.select(title, options, { timeout: timeoutSeconds * 1000 });
+	}
+
+	const baseTitle = title.replace(/\s*\(\d+s 후 1번 자동 실행\)$/, "");
+	const result = await ctx.ui.custom<{ choice?: string; timedOut: boolean }>((tui, theme, keybindings, done) => {
+		let selectedIndex = 0;
+		let remainingSeconds = Math.ceil(timeoutSeconds);
+		let countdownActive = true;
+		let cachedLines: string[] | undefined;
+		let cachedWidth: number | undefined;
+		let completed = false;
+
+		const finish = (choice: string | undefined, timedOut = false) => {
+			if (completed) return;
+			completed = true;
+			done({ choice, timedOut });
+		};
+
+		const refresh = () => {
+			cachedLines = undefined;
+			cachedWidth = undefined;
+			tui.requestRender();
+		};
+
+		const stopCountdownForUserInput = () => {
+			if (!countdownActive) return;
+			countdownActive = false;
+			refresh();
+		};
+
+		const intervalId = setInterval(() => {
+			if (!countdownActive) return;
+			remainingSeconds--;
+			refresh();
+			if (remainingSeconds <= 0) finish(options[0], true);
+		}, 1000);
+
+		function handleInput(data: string) {
+			if (keybindings.matches(data, "tui.select.up") || data === "k") {
+				stopCountdownForUserInput();
+				selectedIndex = Math.max(0, selectedIndex - 1);
+				refresh();
+				return;
+			}
+			if (keybindings.matches(data, "tui.select.down") || data === "j") {
+				stopCountdownForUserInput();
+				selectedIndex = Math.min(options.length - 1, selectedIndex + 1);
+				refresh();
+				return;
+			}
+			if (keybindings.matches(data, "tui.select.confirm") || data === "\n" || data === "\r") {
+				finish(options[selectedIndex]);
+				return;
+			}
+			if (keybindings.matches(data, "tui.select.cancel")) {
+				finish(undefined);
+			}
+		}
+
+		function render(width = 80): string[] {
+			const renderWidth = Math.max(1, width);
+			if (cachedLines && cachedWidth === renderWidth) return cachedLines;
+			const renderedTitle = countdownActive ? `${baseTitle} (${remainingSeconds}s 후 1번 자동 실행)` : `${baseTitle} (자동 실행 일시 중지)`;
+			const lines = [theme.fg("accent", truncateToWidth(renderedTitle, renderWidth)), ""];
+			for (let i = 0; i < options.length; i++) {
+				const selected = i === selectedIndex;
+				const prefix = selected ? "→ " : "  ";
+				const optionWidth = Math.max(0, renderWidth - visibleWidth(prefix));
+				const option = truncateToWidth(options[i], optionWidth);
+				lines.push(selected ? `${theme.fg("accent", prefix)}${theme.fg("accent", option)}` : `${prefix}${theme.fg("text", option)}`);
+			}
+			lines.push("", theme.fg("dim", truncateToWidth("↑↓ navigate (stops auto-run) • Enter select • Esc cancel", renderWidth)));
+			cachedWidth = renderWidth;
+			cachedLines = lines;
+			return lines;
+		}
+
+		return {
+			render,
+			handleInput,
+			invalidate: () => {
+				cachedLines = undefined;
+				cachedWidth = undefined;
+			},
+			dispose: () => clearInterval(intervalId),
+		};
+	});
+
+	return result.timedOut ? options[0] : result.choice;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -717,11 +857,7 @@ async function handleAutoprompt(pi: ExtensionAPI, ctx: ExtensionContext): Promis
 		const customOption = "직접 입력...";
 		const stopOption = "중지";
 		const options = [...suggestions.map(optionLabel), customOption, stopOption];
-		const choice = await ctx.ui.select(
-			`pi-autoprompt: 다음 작업 선택 (${timeoutSeconds}s 후 1번 자동 실행)`,
-			options,
-			{ timeout: timeoutSeconds * 1000 },
-		);
+		const choice = await selectAutopromptChoice(ctx, `pi-autoprompt: 다음 작업 선택 (${timeoutSeconds}s 후 1번 자동 실행)`, options);
 
 		let promptToSend: string | undefined;
 		if (choice === stopOption) {
