@@ -1,6 +1,6 @@
 {
   "name": "@kim05/pi-autoprompt",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "A Pi extension that automatically continues with required follow-up coding tasks.",
   "type": "module",
   "license": "MIT",
